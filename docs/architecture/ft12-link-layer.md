@@ -132,23 +132,30 @@ confirmed.
 In `LinkMode.BALANCED` the link is a symmetric, full-duplex, point-to-point connection between two
 **combined stations**, and `BalancedEngine` runs regardless of `Role`. Each station runs a primary
 process (the frames it initiates, with its own FCB) and a secondary process (acknowledging the
-peer's frames, tracking the peer's FCB) at the same time. The `Role` selects only the small
-asymmetries: the `DIR` bit on every outgoing frame (`CLIENT` → `DIR=1`, `SERVER` → `DIR=0`), which
-station initiates the link-reset bring-up, and which station may drive
-`startDataTransfer()`/`stopDataTransfer()`.
+peer's frames, tracking the peer's FCB) at the same time. The `Role` determines the `DIR` bit on
+outgoing frames (`CLIENT` → `DIR=1`, `SERVER` → `DIR=0`), when the primary handshake starts, and
+which station may call `startDataTransfer()` and `stopDataTransfer()`.
 
 - **Link-reset bring-up is the data-transfer-start analog.** A `Role.CLIENT` station's
   `startDataTransfer()` drives the handshake **FC9 → FC11 → FC0 → ack**: it sends a
   request-status-of-link (`FC9`), and on the peer's status-of-link (`FC11`) reply it sends a
   reset-of-remote-link (`FC0`); the positive acknowledgement of that reset completes the bring-up.
-  On the initiating CLIENT, completion sets primary `nextFcb = true` and initializes the local
-  secondary receive state (`expectedFcb = false`, no cached response). It makes the link available,
-  fires `Events.onDataTransferStateChanged(true)`, completes the stage returned by
+  Completion sets primary `nextFcb = true` and, if the peer has not reset the local secondary yet,
+  initializes its receive state (`expectedFcb = false`, no cached response). It makes the link
+  available, fires `Events.onDataTransferStateChanged(true)`, completes the stage returned by
   `startDataTransfer()`, and flushes queued user data when the peer is ready.
+- **A standby client waits for an explicit start.** With `startDataTransferOnConnect(false)`, the
+  client acknowledges an incoming reset and can receive the peer's data. It waits for
+  `startDataTransfer()` to initiate its own handshake. Until that handshake completes, the client
+  reports data transfer as stopped, queues outgoing data, and sends no keep-alive probes.
 - **A `Role.SERVER` station follows the peer.** It reaches the available state by *receiving* the
   peer's reset-of-remote-link, which sets the link available, fires the same data-transfer-state
-  event, acknowledges, and flushes its own queued data. `isDataTransferStarted()` returns whether the
-  link is available.
+  event, and acknowledges. `isDataTransferStarted()` returns whether the link is available.
+- **Each station resets the peer's link before it sends user data.** The peer's reset initializes
+  only the local secondary; the peer's secondary stays in the "not reset" state until this station
+  resets it, and such a secondary ignores user data. After acknowledging the first peer reset, the
+  SERVER therefore runs the same **FC9 → FC11 → FC0 → ack** handshake for its own primary direction,
+  and its queued user data waits for that handshake to complete.
 - **A received reset affects the secondary direction.** It clears the received-frame FCB and cached
   response. The SERVER therefore resets only its secondary during the CLIENT's bring-up. Its
   independent primary retains its next FCB, any outstanding transaction, and its confirmation
@@ -164,9 +171,9 @@ station initiates the link-reset bring-up, and which station may drive
 - **There is no stop-data service.** `stopDataTransfer()` (CLIENT only) completes immediately and
   leaves the link available; it exists only to satisfy the `Session` contract symmetrically with
   `startDataTransfer()`. Both methods throw `IllegalStateException` on a `SERVER` station.
-- **User data is one frame at a time.** `sendAsdu(asdu)` queues the ASDU and flushes the queue; the
-  flush sends a send/confirm user-data frame (`FC3`, `FCV=1`) only while the link is available and no
-  primary frame is outstanding. Queued ASDUs go out in submission order.
+- **User data is one frame at a time.** `sendAsdu(asdu)` queues the ASDU. The engine sends a
+  send/confirm user-data frame (`FC3`, `FCV=1`) only after its own primary handshake completes and
+  while no primary frame is outstanding. Queued ASDUs go out in submission order.
 - **DFC back-pressure.** An acknowledgement with `DFC=1` confirms the current ASDU and advances its
   FCB, but suspends further data sends. A negative acknowledgement (`FC1`) retains the rejected ASDU
   and its FCB. Both start request-status (`FC9`) probes; only a ready status (`FC11`, `DFC=0`) resumes
@@ -305,10 +312,11 @@ How the engines run them:
 connect ──► onConnected()              reset link state, (balanced) arm link-state timer
             │
   CLIENT/   startDataTransfer():
-  BALANCED:   FC9 ─► FC11 ─► FC0 ─► ack ─► linkAvailable, onDataTransferStateChanged(true)
+  BALANCED:   FC9 ─► FC11 ─► FC0 ─► ack ─► onDataTransferStateChanged(true)
   CLIENT/   startDataTransfer():
   MASTER:     arm poll timer, pump() ─► per-slave FC9/FC11/FC0 bring-up
-  SERVER:   (await peer reset) ──────────► linkAvailable, onDataTransferStateChanged(true)
+  SERVER:   (await peer reset) ──────────► onDataTransferStateChanged(true), ack
+  BALANCED:   then FC9 ─► FC11 ─► FC0 ─► ack ─► release queued data when the peer is ready
             │
   data:     sendAsdu(...) ─► balanced/master: one outstanding FC3 frame, else queued
                              slave: buffered into class-1 / class-2 queues, sent on poll
