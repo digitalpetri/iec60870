@@ -36,9 +36,8 @@ import org.slf4j.LoggerFactory;
  * <p>In FT1.2 balanced transmission both stations are <em>combined</em>: each runs a primary
  * process (frames it initiates, with its own FCB) and a secondary process (acknowledging frames it
  * receives, tracking the peer's FCB) at the same time, regardless of {@link Ft12LinkLayer.Role}.
- * The role selects only the small asymmetries: the DIR bit on every outgoing frame, which station
- * initiates the link-reset bring-up, and which station may drive {@link
- * #startDataTransfer()}/{@link #stopDataTransfer()}.
+ * The role determines the DIR bit on outgoing frames, when the primary handshake starts, and which
+ * station may call {@link #startDataTransfer()} and {@link #stopDataTransfer()}.
  *
  * <p>The link layer is constructed for {@link LinkMode#BALANCED balanced} mode only; the unbalanced
  * master/secondary machine is not implemented here.
@@ -46,11 +45,11 @@ import org.slf4j.LoggerFactory;
  * <p><b>Lifecycle.</b> Call {@link #onConnected()} once the serial port is open to reset the link
  * state and arm the idle timer; then feed every inbound frame to {@link #onFrame(Ft12Frame)} and
  * send application data with {@link #sendAsdu(Asdu)}. A {@link Ft12LinkLayer.Role#CLIENT} drives
- * the link-reset bring-up with {@link #startDataTransfer()}, which completes when the link becomes
- * available; a {@link Ft12LinkLayer.Role#SERVER} reaches the available state by receiving the
- * peer's reset-of-remote-link frame. Either station sends user data only after it has reset the
- * peer's link itself, so a SERVER answers the peer's reset with its own request-status-of-link and
- * reset-of-remote-link. Call {@link #close()} when the transport goes away; it is idempotent.
+ * its primary handshake with {@link #startDataTransfer()}, even if the peer has already reset the
+ * client's secondary. A {@link Ft12LinkLayer.Role#SERVER} becomes available on the first peer reset
+ * and starts its own primary handshake after acknowledging that reset. Both roles wait for the peer
+ * to acknowledge their own reset before sending user data. Call {@link #close()} when the transport
+ * goes away. It is idempotent.
  *
  * <p><b>Threading.</b> All mutable state is guarded by a single internal lock, and the timer
  * callbacks scheduled on the injected {@link ScheduledExecutorService} acquire that same lock, so a
@@ -119,11 +118,6 @@ final class BalancedEngine implements Ft12Engine {
 
   private boolean closed;
 
-  /**
-   * Whether the link is reset and available for user data; equals {@link #isDataTransferStarted()}.
-   */
-  private boolean linkAvailable;
-
   // Primary process: the frames this station initiates and the FCB it stamps on them.
   private boolean primaryReset; // true once the peer acknowledged our reset-of-remote-link
   private boolean nextFcb; // FCB for the next FCV=1 primary frame; true after a link reset
@@ -138,7 +132,7 @@ final class BalancedEngine implements Ft12Engine {
   private @Nullable CompletableFuture<Void> pendingStart;
 
   // Secondary process: the FCB this station expects on the peer's FCV=1 primary frames.
-  private boolean secondaryReset; // true once the peer has reset our secondary
+  private boolean secondaryReset; // true when our secondary can accept user data
   private boolean expectedFcb; // expected FCB on the next FCV=1 primary frame from the peer
   private @Nullable Ft12Frame
       lastSecondaryResponse; // cached response, replayed on an unchanged FCB
@@ -303,7 +297,7 @@ final class BalancedEngine implements Ft12Engine {
       if (closed) {
         return failedFuture(new ConnectionClosedException("session is closed"));
       }
-      if (linkAvailable && primaryReset) {
+      if (primaryReset) {
         return CompletableFuture.completedFuture(null);
       }
       if (pendingStart != null) {
@@ -311,9 +305,7 @@ final class BalancedEngine implements Ft12Engine {
       }
       CompletableFuture<Void> future = new CompletableFuture<>();
       pendingStart = future;
-      if (!isBringingUp()) {
-        beginBringUp();
-      }
+      beginBringUp();
       return future;
     } finally {
       lock.unlock();
@@ -347,7 +339,8 @@ final class BalancedEngine implements Ft12Engine {
   }
 
   /**
-   * Reports whether the link is reset and available for user-data transfer.
+   * Reports whether the client's reset has been acknowledged. A server can receive data at that
+   * point while its own primary handshake is still in progress.
    *
    * @return {@code true} if the link is available.
    */
@@ -355,7 +348,7 @@ final class BalancedEngine implements Ft12Engine {
   public boolean isDataTransferStarted() {
     lock.lock();
     try {
-      return linkAvailable;
+      return role == Ft12LinkLayer.Role.CLIENT ? primaryReset : secondaryReset;
     } finally {
       lock.unlock();
     }
@@ -498,18 +491,17 @@ final class BalancedEngine implements Ft12Engine {
     // receives our FC0; its primary sequence remains independent.
     primaryReset = true;
     nextFcb = true;
-    if (!secondaryReset) {
-      // The peer has not reset our secondary (yet): initialize its receive state here. A SERVER
-      // brings up its primary after the peer's reset, and must keep the FCB state that reset set.
-      secondaryReset = true;
-      expectedFcb = false;
-      lastSecondaryResponse = null;
-    }
-    if (!linkAvailable) {
-      linkAvailable = true;
+
+    if (role == Ft12LinkLayer.Role.CLIENT) {
+      // Accept data from peers that omit the reverse reset. If the peer already reset us, keep
+      // the FCB and cached response for any data received during our handshake.
+      if (!secondaryReset) {
+        resetSecondary();
+      }
       events.onDataTransferStateChanged(true);
+      completePendingStart();
     }
-    completePendingStart();
+
     if (closed) {
       return;
     }
@@ -684,26 +676,24 @@ final class BalancedEngine implements Ft12Engine {
   private void handleResetFromPeer() {
     // FC0 resets our secondary process only (IEC 60870-5-101 6.2.1.2). The independent
     // primary process keeps its FCB, outstanding transaction, and confirmation deadline.
-    secondaryReset = true;
-    expectedFcb = false;
-    lastSecondaryResponse = null;
-    if (!linkAvailable) {
-      linkAvailable = true;
+    boolean startServer = role == Ft12LinkLayer.Role.SERVER && !secondaryReset;
+    resetSecondary();
+
+    if (startServer) {
       events.onDataTransferStateChanged(true);
     }
     output.send(makeAck());
-    if (closed) {
-      return;
-    }
-    if (!primaryReset && pending == null) {
-      // The peer's reset initializes only our secondary. Before this station sends user data it
-      // must reset the peer's secondary in turn (IEC 60870-5-101 6.2.1.2, Figure 8): a secondary
-      // that was never reset ignores user data.
+
+    // A standby client waits for startDataTransfer() even if the peer resets it first.
+    if (startServer && !closed) {
       beginBringUp();
-      return;
     }
-    // An outstanding primary still owns the window.
-    flushSendQueue();
+  }
+
+  private void resetSecondary() {
+    secondaryReset = true;
+    expectedFcb = false;
+    lastSecondaryResponse = null;
   }
 
   private void handleTestFunction(LinkControlField control) {
@@ -772,7 +762,7 @@ final class BalancedEngine implements Ft12Engine {
     // Window of one: at most a single outstanding primary frame, and only once the link is
     // available. Loop so an ASDU whose framing fails (see the catch below) does not stall the
     // queue: its transaction is rolled back and the next queued ASDU is attempted on the same turn.
-    while (linkAvailable && primaryReset && pending == null && !sendQueue.isEmpty()) {
+    while (primaryReset && pending == null && !sendQueue.isEmpty()) {
       Entry entry = sendQueue.removeFirst();
       Asdu asdu = entry.asdu();
       // A queue slot freed up; wake any publisher parked on capacity (BLOCK policy).
@@ -943,7 +933,7 @@ final class BalancedEngine implements Ft12Engine {
         return;
       }
       linkStateFuture = null;
-      if (linkAvailable && pending == null && sendQueue.isEmpty()) {
+      if (primaryReset && pending == null && sendQueue.isEmpty()) {
         // The link has been idle: probe it with a request-status-of-link keep-alive.
         pending = PendingPrimary.KEEPALIVE;
         retryCount = 0;
@@ -1008,7 +998,6 @@ final class BalancedEngine implements Ft12Engine {
   // --- Misc -----------------------------------------------------------------------------------
 
   private void resetState() {
-    linkAvailable = false;
     primaryReset = false;
     nextFcb = true;
     pending = null;
@@ -1048,10 +1037,6 @@ final class BalancedEngine implements Ft12Engine {
             asdu.commonAddress(),
             asdu.objects());
     events.onAsdu(rejection);
-  }
-
-  private boolean isBringingUp() {
-    return pending == PendingPrimary.BRING_UP_STATUS || pending == PendingPrimary.BRING_UP_RESET;
   }
 
   private static boolean isLinkServiceFailure(int functionCode) {

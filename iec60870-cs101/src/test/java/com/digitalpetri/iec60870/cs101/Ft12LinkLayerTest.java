@@ -120,6 +120,79 @@ class Ft12LinkLayerTest {
     start.toCompletableFuture().get(1, TimeUnit.SECONDS);
   }
 
+  @Test
+  void clientWaitsForExplicitStartAfterPeerReset() {
+    Ft12LinkLayer client = newClient();
+    client.onConnected();
+
+    // A standby client acknowledges the peer's reset without initiating any traffic of its own.
+    client.onFrame(inboundPrimaryReset());
+    scheduler.advance(LINK_STATE_MILLIS, TimeUnit.MILLISECONDS);
+    assertEquals(List.of(new Ft12Frame.SingleChar()), output.frames());
+    assertFalse(client.isDataTransferStarted());
+    assertTrue(events.dataTransferChanges().isEmpty());
+    assertEquals(0, events.closedCount());
+    output.clear();
+
+    Asdu queued = asdu(10);
+    client.sendAsdu(queued);
+    assertTrue(output.frames().isEmpty());
+
+    CompletionStage<Void> start = client.startDataTransfer();
+    assertFalse(start.toCompletableFuture().isDone());
+    assertEquals(1, output.frames().size());
+    Ft12Frame.FixedLength fc9 =
+        assertInstanceOf(Ft12Frame.FixedLength.class, output.frames().get(0));
+    assertEquals(FC_REQUEST_STATUS_OF_LINK, fc9.control().functionCode());
+    output.clear();
+
+    client.onFrame(inboundSecondary(FC_STATUS_OF_LINK));
+    assertEquals(1, output.frames().size());
+    Ft12Frame.FixedLength fc0 =
+        assertInstanceOf(Ft12Frame.FixedLength.class, output.frames().get(0));
+    assertEquals(FC_RESET_REMOTE_LINK, fc0.control().functionCode());
+    assertFalse(start.toCompletableFuture().isDone());
+    assertTrue(events.dataTransferChanges().isEmpty());
+    output.clear();
+
+    client.onFrame(inboundSecondary(FC_ACK));
+    assertTrue(start.toCompletableFuture().isDone());
+    assertFalse(start.toCompletableFuture().isCompletedExceptionally());
+    assertTrue(client.isDataTransferStarted());
+    assertEquals(List.of(Boolean.TRUE), events.dataTransferChanges());
+    assertEquals(1, output.frames().size());
+    Ft12Frame.Variable data = assertInstanceOf(Ft12Frame.Variable.class, output.frames().get(0));
+    assertEquals(queued, data.asdu());
+    assertTrue(data.control().fcb());
+  }
+
+  @Test
+  void peerResetDuringClientStartPreservesBothDirections() {
+    Ft12LinkLayer client = newClient();
+    client.onConnected();
+    CompletionStage<Void> start = client.startDataTransfer();
+    client.onFrame(inboundSecondary(FC_STATUS_OF_LINK));
+    output.clear();
+
+    // The peer's reset crosses ours. Its data can arrive before it acknowledges our reset.
+    client.onFrame(inboundPrimaryReset());
+    Asdu first = asdu(10);
+    client.onFrame(inboundUserData(true, first));
+    assertEquals(List.of(new Ft12Frame.SingleChar(), new Ft12Frame.SingleChar()), output.frames());
+    assertEquals(List.of(first), events.asdus());
+    assertTrue(events.dataTransferChanges().isEmpty());
+    assertFalse(start.toCompletableFuture().isDone());
+    output.clear();
+
+    client.onFrame(inboundSecondary(FC_ACK));
+    assertTrue(start.toCompletableFuture().isDone());
+    assertEquals(List.of(Boolean.TRUE), events.dataTransferChanges());
+
+    client.onFrame(inboundUserData(true, first));
+    assertEquals(List.of(new Ft12Frame.SingleChar()), output.frames());
+    assertEquals(List.of(first), events.asdus(), "the retry must only replay the ACK");
+  }
+
   // --- Data send: window of one + FCB stop-and-wait --------------------------------------------
 
   @Test
@@ -294,40 +367,6 @@ class Ft12LinkLayerTest {
     assertEquals(FC_USER_DATA, data.control().functionCode());
     assertEquals(a, data.asdu());
     assertEquals(0, client.pendingSendCount());
-  }
-
-  @Test
-  void clientResetByThePeerFirstStillResetsThePeerLink() {
-    Ft12LinkLayer client = newClient();
-    client.onConnected();
-
-    // The peer resets our secondary before we start: we bring up our own primary in turn.
-    client.onFrame(inboundPrimaryReset());
-    assertEquals(2, output.frames().size());
-    assertInstanceOf(Ft12Frame.SingleChar.class, output.frames().get(0));
-    Ft12Frame.FixedLength fc9 =
-        assertInstanceOf(Ft12Frame.FixedLength.class, output.frames().get(1));
-    assertEquals(FC_REQUEST_STATUS_OF_LINK, fc9.control().functionCode());
-    output.clear();
-
-    // Starting now joins that bring-up instead of completing at once or starting another one.
-    CompletionStage<Void> start = client.startDataTransfer();
-    assertFalse(start.toCompletableFuture().isDone());
-    assertTrue(output.frames().isEmpty());
-    client.sendAsdu(asdu(10));
-    assertTrue(output.frames().isEmpty(), "no user data before the peer's link is reset");
-
-    client.onFrame(inboundSecondary(FC_STATUS_OF_LINK));
-    Ft12Frame.FixedLength fc0 =
-        assertInstanceOf(Ft12Frame.FixedLength.class, output.frames().get(0));
-    assertEquals(FC_RESET_REMOTE_LINK, fc0.control().functionCode());
-    output.clear();
-
-    client.onFrame(inboundSecondary(FC_ACK));
-    assertTrue(start.toCompletableFuture().isDone());
-    Ft12Frame.Variable data = assertInstanceOf(Ft12Frame.Variable.class, output.frames().get(0));
-    assertEquals(FC_USER_DATA, data.control().functionCode());
-    assertTrue(data.control().fcb());
   }
 
   // --- SERVER role -----------------------------------------------------------------------------
